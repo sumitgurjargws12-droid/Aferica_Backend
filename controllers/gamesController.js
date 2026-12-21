@@ -482,6 +482,24 @@ const deleteGame = asyncHandler(async (req, res) => {
   res.json({ ok: true, deletedGameId: game.id });
 });
 
+const bulkDeleteGames = asyncHandler(async (req, res) => {
+  const rawIds = req.body?.ids;
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    throw new ApiError(400, "ids array is required and cannot be empty.");
+  }
+
+  const ids = [...new Set(rawIds.map((id) => String(id).trim()).filter(Boolean))];
+  if (ids.length === 0) {
+    throw new ApiError(400, "No valid game ids provided.");
+  }
+
+  const result = await Game.deleteMany({ id: { $in: ids } });
+  res.json({
+    ok: true,
+    deletedCount: result.deletedCount || 0,
+  });
+});
+
 module.exports = {
   listGames,
   getGame,
@@ -489,4 +507,5 @@ module.exports = {
   bulkCreateGames,
   updateGame,
   deleteGame,
+  bulkDeleteGames,
 };

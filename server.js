@@ -27,17 +27,7 @@ app.use(express.json({ limit: "15mb" }));
 app.use(morgan("dev"));
 
 app.get("/", (_req, res) => {
-  res.json({
-    name: "Africa's Bet Backend API",
-    version: "1.0.0",
-    endpoints: {
-      health: "/api/health",
-      countries: "/api/countries",
-      providers: "/api/providers",
-      games: "/api/games",
-      parsePdf: "/api/upload/parse-pdf",
-    },
-  });
+  res.json({ "Backend is running successfully": true });
 });
 
 app.use("/api/health", healthRoutes);

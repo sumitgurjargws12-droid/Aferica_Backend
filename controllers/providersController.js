@@ -417,6 +417,52 @@ const deleteProvider = asyncHandler(async (req, res) => {
   res.json({ ok: true, deletedProviderId: provider.providerId });
 });
 
+const bulkDeleteProviders = asyncHandler(async (req, res) => {
+  const rawIds = req.body?.providerIds;
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    throw new ApiError(400, "providerIds array is required and cannot be empty.");
+  }
+
+  const providerIds = [
+    ...new Set(rawIds.map((id) => String(id).trim()).filter(Boolean)),
+  ];
+  if (providerIds.length === 0) {
+    throw new ApiError(400, "No valid providerIds provided.");
+  }
+
+  const cascade =
+    req.body?.cascade === true || req.query.cascade === "true";
+
+  const linkedGamesCount = await Game.countDocuments({
+    providerId: { $in: providerIds },
+  });
+
+  if (linkedGamesCount > 0 && !cascade) {
+    throw new ApiError(
+      409,
+      `Selected providers still have ${linkedGamesCount} game(s). Pass cascade=true to delete them too.`
+    );
+  }
+
+  let deletedGames = 0;
+  if (linkedGamesCount > 0 && cascade) {
+    const gameRes = await Game.deleteMany({
+      providerId: { $in: providerIds },
+    });
+    deletedGames = gameRes.deletedCount || 0;
+  }
+
+  const provRes = await Provider.deleteMany({
+    providerId: { $in: providerIds },
+  });
+
+  res.json({
+    ok: true,
+    deletedProviders: provRes.deletedCount || 0,
+    deletedGames,
+  });
+});
+
 module.exports = {
   listProviders,
   getProvider,
@@ -424,4 +470,5 @@ module.exports = {
   bulkCreateProviders,
   updateProvider,
   deleteProvider,
+  bulkDeleteProviders,
 };

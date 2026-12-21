@@ -6,11 +6,14 @@ const {
   bulkCreateProviders,
   updateProvider,
   deleteProvider,
+  bulkDeleteProviders,
 } = require("../controllers/providersController");
 
 const router = express.Router();
 
 router.post("/bulk", bulkCreateProviders);
+router.delete("/bulk", bulkDeleteProviders);
+router.post("/bulk-delete", bulkDeleteProviders);
 router.route("/").get(listProviders).post(createProvider);
 router
   .route("/:id")
