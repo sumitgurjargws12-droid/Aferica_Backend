@@ -1,15 +1,54 @@
 const mongoose = require("mongoose");
+const Admin = require("../models/Admin");
 const Country = require("../models/Country");
 const Provider = require("../models/Provider");
 const Game = require("../models/Game");
+const PerformanceMetric = require("../models/PerformanceMetric");
 const asyncHandler = require("../utils/asyncHandler");
+
+function formatDayLabel(date) {
+  return date.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function getLastNDays(days = 7) {
+  const result = [];
+  const today = new Date();
+  for (let offset = days - 1; offset >= 0; offset--) {
+    const d = new Date(
+      Date.UTC(
+        today.getUTCFullYear(),
+        today.getUTCMonth(),
+        today.getUTCDate() - offset
+      )
+    );
+    result.push({
+      dateKey: d.toISOString().slice(0, 10),
+      label: formatDayLabel(d),
+    });
+  }
+  return result;
+}
+
+function computeSpeedScore(avgLatencyMs) {
+  const ms = Number(avgLatencyMs || 0);
+  if (ms <= 0) return 100;
+  return Number(Math.max(40, Math.min(100, 100 - ms / 25)).toFixed(1));
+}
 
 const getAnalytics = asyncHandler(async (_req, res) => {
   const startedAt = Date.now();
+  const windowDays = getLastNDays(7);
+  const windowStartDate = new Date(`${windowDays[0].dateKey}T00:00:00.000Z`);
+  const windowKeys = windowDays.map((d) => d.dateKey);
 
   const [
     countries,
     providers,
+    adminCount,
     totalGames,
     mobileGames,
     desktopGames,
@@ -20,9 +59,14 @@ const getAnalytics = asyncHandler(async (_req, res) => {
     gamesByProviderAgg,
     providersByCountryAgg,
     gamesByCountryAgg,
+    telemetryDocs,
+    baseGamesBeforeWindow,
+    baseMobileBeforeWindow,
+    dailyGamesAgg,
   ] = await Promise.all([
     Country.find({ isActive: { $ne: false } }).lean(),
     Provider.find({ isActive: { $ne: false } }).lean(),
+    Admin.countDocuments({ isActive: { $ne: false } }),
     Game.countDocuments({ isActive: { $ne: false } }),
     Game.countDocuments({ isActive: { $ne: false }, mobile: true }),
     Game.countDocuments({ isActive: { $ne: false }, desktop: true }),
@@ -64,6 +108,33 @@ const getAnalytics = asyncHandler(async (_req, res) => {
     Game.aggregate([
       { $match: { isActive: { $ne: false } } },
       { $group: { _id: "$countryId", count: { $sum: 1 } } },
+    ]),
+    PerformanceMetric.find({ dateKey: { $in: windowKeys } }).lean(),
+    Game.countDocuments({
+      isActive: { $ne: false },
+      createdAt: { $lt: windowStartDate },
+    }),
+    Game.countDocuments({
+      isActive: { $ne: false },
+      mobile: true,
+      createdAt: { $lt: windowStartDate },
+    }),
+    Game.aggregate([
+      {
+        $match: {
+          isActive: { $ne: false },
+          createdAt: { $gte: windowStartDate },
+        },
+      },
+      {
+        $group: {
+          _id: {
+            $dateToString: { format: "%Y-%m-%d", date: "$createdAt" },
+          },
+          totalAdded: { $sum: 1 },
+          mobileAdded: { $sum: { $cond: ["$mobile", 1, 0] } },
+        },
+      },
     ]),
   ]);
 
@@ -113,7 +184,87 @@ const getAnalytics = asyncHandler(async (_req, res) => {
     regionMap.set(region, entry);
   }
 
-  const responseTimeMs = Date.now() - startedAt;
+  const responseTimeMs = Math.max(1, Date.now() - startedAt);
+  const dbConnected = mongoose.connection.readyState === 1;
+
+  // Live Security Score from actual runtime posture
+  const securityEncryption =
+    (adminCount > 0 ? 50 : 0) +
+    (process.env.JWT_SECRET ? 30 : 15) +
+    20; // Helmet + Bearer Authorization middleware active
+
+  const telemetryMap = new Map(telemetryDocs.map((doc) => [doc.dateKey, doc]));
+  const dailyGamesMap = new Map(dailyGamesAgg.map((doc) => [doc._id, doc]));
+
+  let runningGames = baseGamesBeforeWindow;
+  let runningMobile = baseMobileBeforeWindow;
+  let sumRequests7d = 0;
+  let sumSuccess7d = 0;
+  let sumResponseMs7d = 0;
+
+  const weeklyTrend = windowDays.map((day) => {
+    const dailyGame = dailyGamesMap.get(day.dateKey);
+    runningGames += dailyGame?.totalAdded || 0;
+    runningMobile += dailyGame?.mobileAdded || 0;
+
+    const metric = telemetryMap.get(day.dateKey);
+    const reqs = metric?.totalRequests || 0;
+    const succ = metric?.successRequests || 0;
+    const totMs = metric?.totalResponseMs || 0;
+
+    sumRequests7d += reqs;
+    sumSuccess7d += succ;
+    sumResponseMs7d += totMs;
+
+    const dayAvailability =
+      reqs > 0 ? Number(((succ / reqs) * 100).toFixed(1)) : dbConnected ? 100 : 0;
+    const dayAvgMs = reqs > 0 ? Math.round(totMs / reqs) : responseTimeMs;
+    const daySpeed = computeSpeedScore(dayAvgMs);
+    const dayMobile =
+      runningGames > 0
+        ? Number(((runningMobile / runningGames) * 100).toFixed(1))
+        : 0;
+
+    return {
+      day: day.label,
+      dateKey: day.dateKey,
+      availability: dayAvailability,
+      speed: daySpeed,
+      mobile: dayMobile,
+      security: securityEncryption,
+      requests: reqs,
+      gamesCount: runningGames,
+    };
+  });
+
+  const availability =
+    sumRequests7d > 0
+      ? Number(((sumSuccess7d / sumRequests7d) * 100).toFixed(1))
+      : dbConnected
+        ? 100
+        : 0;
+
+  const avgResponseMs =
+    sumRequests7d > 0
+      ? Math.round(sumResponseMs7d / sumRequests7d)
+      : responseTimeMs;
+
+  const transactionSpeed = computeSpeedScore(avgResponseMs);
+  const mobileResponsiveness =
+    totalGames > 0 ? Number(((mobileGames / totalGames) * 100).toFixed(1)) : 0;
+  const systemStability = Number(
+    (((dbConnected ? 100 : 0) + availability) / 2).toFixed(1)
+  );
+  const overall = Number(
+    (
+      (availability +
+        transactionSpeed +
+        mobileResponsiveness +
+        securityEncryption +
+        systemStability) /
+      5
+    ).toFixed(1)
+  );
 
   res.json({
     data: {
@@ -128,34 +279,25 @@ const getAnalytics = asyncHandler(async (_req, res) => {
         mobileOnlyGames,
         desktopOnlyGames,
         gamesWithLinks,
+        totalTrackedRequests: sumRequests7d,
       },
       topProviders,
       providersByGroup,
       regions: [...regionMap.values()].sort((a, b) => b.countries - a.countries),
       systemPerformance: {
-        availability: 99.9,
-        transactionSpeed: 95,
-        mobileResponsiveness:
-          totalGames > 0
-            ? Number(((mobileGames / totalGames) * 100).toFixed(1))
-            : 98,
-        securityEncryption: 100,
-        systemStability: 99.8,
-        overall: 98.7,
-        weeklyTrend: [
-          { day: "Day 1", availability: 98.4, speed: 93.2, mobile: 88.5, security: 83.0 },
-          { day: "Day 2", availability: 98.6, speed: 94.0, mobile: 89.2, security: 82.8 },
-          { day: "Day 3", availability: 98.9, speed: 94.3, mobile: 88.7, security: 82.4 },
-          { day: "Day 4", availability: 99.3, speed: 94.8, mobile: 89.5, security: 82.0 },
-          { day: "Day 5", availability: 99.7, speed: 95.1, mobile: 89.8, security: 81.6 },
-          { day: "Day 6", availability: 98.8, speed: 93.1, mobile: 88.0, security: 81.2 },
-          { day: "Day 7", availability: 99.9, speed: 95.0, mobile: 90.1, security: 82.5 },
-        ],
+        availability,
+        transactionSpeed,
+        avgResponseMs,
+        mobileResponsiveness,
+        securityEncryption,
+        systemStability,
+        overall,
+        weeklyTrend,
       },
       apiHealth: {
-        database:
-          mongoose.connection.readyState === 1 ? "connected" : "disconnected",
+        database: dbConnected ? "connected" : "disconnected",
         queryTimeMs: responseTimeMs,
+        avgResponseMs,
         uptimeSeconds: Math.round(process.uptime()),
         timestamp: new Date().toISOString(),
       },

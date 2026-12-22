@@ -8,18 +8,19 @@ const {
   deleteProvider,
   bulkDeleteProviders,
 } = require("../controllers/providersController");
+const { requireAuth } = require("../middlewares/Authorization");
 
 const router = express.Router();
 
-router.post("/bulk", bulkCreateProviders);
-router.delete("/bulk", bulkDeleteProviders);
-router.post("/bulk-delete", bulkDeleteProviders);
-router.route("/").get(listProviders).post(createProvider);
+router.post("/bulk", requireAuth, bulkCreateProviders);
+router.delete("/bulk", requireAuth, bulkDeleteProviders);
+router.post("/bulk-delete", requireAuth, bulkDeleteProviders);
+router.route("/").get(listProviders).post(requireAuth, createProvider);
 router
   .route("/:id")
   .get(getProvider)
-  .put(updateProvider)
-  .patch(updateProvider)
-  .delete(deleteProvider);
+  .put(requireAuth, updateProvider)
+  .patch(requireAuth, updateProvider)
+  .delete(requireAuth, deleteProvider);
 
 module.exports = router;

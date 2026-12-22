@@ -8,18 +8,19 @@ const {
   updateCountry,
   deleteCountry,
 } = require("../controllers/countriesController");
+const { requireAuth } = require("../middlewares/Authorization");
 
 const router = express.Router();
 
 router.get("/flag", resolveFlagByName);
 router.get("/flag/:name", resolveFlagByName);
-router.post("/bulk", bulkCreateCountries);
-router.route("/").get(listCountries).post(createCountry);
+router.post("/bulk", requireAuth, bulkCreateCountries);
+router.route("/").get(listCountries).post(requireAuth, createCountry);
 router
   .route("/:id")
   .get(getCountry)
-  .put(updateCountry)
-  .patch(updateCountry)
-  .delete(deleteCountry);
+  .put(requireAuth, updateCountry)
+  .patch(requireAuth, updateCountry)
+  .delete(requireAuth, deleteCountry);
 
 module.exports = router;
