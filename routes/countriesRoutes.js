@@ -2,6 +2,7 @@ const express = require("express");
 const {
   listCountries,
   getCountry,
+  resolveFlagByName,
   createCountry,
   bulkCreateCountries,
   updateCountry,
@@ -10,6 +11,8 @@ const {
 
 const router = express.Router();
 
+router.get("/flag", resolveFlagByName);
+router.get("/flag/:name", resolveFlagByName);
 router.post("/bulk", bulkCreateCountries);
 router.route("/").get(listCountries).post(createCountry);
 router

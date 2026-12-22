@@ -10,6 +10,7 @@ const countriesRoutes = require("./routes/countriesRoutes");
 const providersRoutes = require("./routes/providersRoutes");
 const gamesRoutes = require("./routes/gamesRoutes");
 const uploadRoutes = require("./routes/uploadRoutes");
+const analyticsRoutes = require("./routes/analyticsRoutes");
 const { notFoundHandler, errorHandler } = require("./middlewares/errorHandler");
 
 const app = express();
@@ -35,6 +36,7 @@ app.use("/api/countries", countriesRoutes);
 app.use("/api/providers", providersRoutes);
 app.use("/api/games", gamesRoutes);
 app.use("/api/upload", uploadRoutes);
+app.use("/api/analytics", analyticsRoutes);
 
 app.use(notFoundHandler);
 app.use(errorHandler);

@@ -54,6 +54,11 @@ const countrySchema = new mongoose.Schema(
       type: [String],
       default: ["#11B2BF", "#E7A92B", "#071F29"],
     },
+    flagUrl: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     summary: {
       type: String,
       default: "",

@@ -9,6 +9,13 @@ const {
 const ApiError = require("../utils/ApiError");
 const asyncHandler = require("../utils/asyncHandler");
 const { slugify } = require("../utils/helpers");
+const { resolveCountryFlag } = require("../utils/countryFlag");
+
+function getResolvedFlagUrl(name, code, explicitFlagUrl = "") {
+  const customUrl = String(explicitFlagUrl || "").trim();
+  if (customUrl) return customUrl;
+  return resolveCountryFlag(name, code)?.flagUrl || "";
+}
 
 function buildIdentifierQuery(idOrSlug) {
   const conditions = [
@@ -23,7 +30,7 @@ function buildIdentifierQuery(idOrSlug) {
 }
 
 const listCountries = asyncHandler(async (req, res) => {
-  const { region, q, includeInactive } = req.query;
+  const { region, q, letter, sort, includeInactive } = req.query;
   const filter = {};
 
   if (includeInactive !== "true") {
@@ -31,6 +38,9 @@ const listCountries = asyncHandler(async (req, res) => {
   }
   if (region && region !== "All countries") {
     filter.region = region.trim();
+  }
+  if (letter && /^[a-zA-Z]$/.test(letter.trim())) {
+    filter.name = new RegExp(`^${letter.trim()}`, "i");
   }
   if (q && q.trim()) {
     const regex = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
@@ -42,8 +52,24 @@ const listCountries = asyncHandler(async (req, res) => {
     ];
   }
 
+  const sortMode = String(sort || "az").trim().toLowerCase();
+  let countryQuery = Country.find(filter);
+  if (sortMode === "za" || sortMode === "name_desc") {
+    countryQuery = countryQuery
+      .collation({ locale: "en", strength: 2 })
+      .sort({ name: -1 });
+  } else if (sortMode === "newest") {
+    countryQuery = countryQuery.sort({ createdAt: -1, name: 1 });
+  } else if (sortMode === "created") {
+    countryQuery = countryQuery.sort({ createdAt: 1, name: 1 });
+  } else {
+    countryQuery = countryQuery
+      .collation({ locale: "en", strength: 2 })
+      .sort({ name: 1 });
+  }
+
   const [countries, providerAgg, gameAgg] = await Promise.all([
-    Country.find(filter).sort({ createdAt: 1, name: 1 }).lean(),
+    countryQuery.lean(),
     Provider.aggregate([
       { $match: { isActive: { $ne: false } } },
       { $group: { _id: "$countryId", count: { $sum: 1 } } },
@@ -59,6 +85,7 @@ const listCountries = asyncHandler(async (req, res) => {
 
   const data = countries.map((c) => ({
     ...c,
+    flagUrl: getResolvedFlagUrl(c.name, c.code, c.flagUrl),
     providerCount: provCountMap.get(c.countryId) || 0,
     gameCount: gameCountMap.get(c.countryId) || 0,
   }));
@@ -83,17 +110,53 @@ const getCountry = asyncHandler(async (req, res) => {
   res.json({
     data: {
       ...country,
+      flagUrl: getResolvedFlagUrl(country.name, country.code, country.flagUrl),
       providerCount,
       gameCount,
     },
   });
 });
 
-async function deriveUniqueCountryCode(name) {
+const resolveFlagByName = asyncHandler(async (req, res) => {
+  const name = String(req.query?.name || req.params?.name || "").trim();
+  const code = String(req.query?.code || "").trim();
+
+  if (!name && !code) {
+    return res.json({ data: null });
+  }
+
+  const resolved = resolveCountryFlag(name, code);
+  if (!resolved) {
+    return res.json({ data: null });
+  }
+
+  res.json({
+    data: {
+      name,
+      ...resolved,
+    },
+  });
+});
+
+function resolveBaseCountryCode(name) {
+  const matched = resolveCountryFlag(name);
+  if (matched?.code) {
+    return {
+      base: matched.code,
+      letters: matched.code,
+    };
+  }
   const letters = String(name || "")
     .replace(/[^a-zA-Z]/g, "")
     .toUpperCase();
-  const base = (letters.slice(0, 2) || "CT").padEnd(2, "X");
+  return {
+    base: (letters.slice(0, 2) || "CT").padEnd(2, "X"),
+    letters,
+  };
+}
+
+async function deriveUniqueCountryCode(name) {
+  const { base, letters } = resolveBaseCountryCode(name);
   if (!(await Country.exists({ code: base }))) {
     return base;
   }
@@ -137,6 +200,8 @@ const createCountry = asyncHandler(async (req, res) => {
     req.body?.countryId?.trim().toUpperCase() ||
     (await getNextSequenceId("countryId", "CNT", 4));
 
+  const flagUrl = getResolvedFlagUrl(name, code, req.body?.flagUrl);
+
   const created = await Country.create({
     countryId,
     slug,
@@ -150,6 +215,7 @@ const createCountry = asyncHandler(async (req, res) => {
       Array.isArray(req.body?.flagColors) && req.body.flagColors.length >= 2
         ? req.body.flagColors
         : ["#11B2BF", "#E7A92B", "#071F29"],
+    flagUrl,
     summary:
       req.body?.summary?.trim() ||
       `Explore popular sports and follow the action across ${name}.`,
@@ -160,10 +226,7 @@ const createCountry = asyncHandler(async (req, res) => {
 });
 
 function pickUniqueCodeFromSet(name, usedCodes) {
-  const letters = String(name || "")
-    .replace(/[^a-zA-Z]/g, "")
-    .toUpperCase();
-  const base = (letters.slice(0, 2) || "CT").padEnd(2, "X");
+  const { base, letters } = resolveBaseCountryCode(name);
   if (!usedCodes.has(base)) {
     usedCodes.add(base);
     return base;
@@ -255,6 +318,7 @@ const bulkCreateCountries = asyncHandler(async (req, res) => {
         Array.isArray(item?.flagColors) && item.flagColors.length >= 2
           ? item.flagColors
           : ["#11B2BF", "#E7A92B", "#071F29"],
+      flagUrl: getResolvedFlagUrl(name, code, item?.flagUrl),
       summary:
         item?.summary?.trim() ||
         `Explore popular sports and follow the action across ${name}.`,
@@ -321,6 +385,11 @@ async function performCountryUpdate(req, res) {
   if (Array.isArray(updates.flagColors) && updates.flagColors.length >= 2) {
     country.flagColors = updates.flagColors;
   }
+  if (updates.flagUrl !== undefined) {
+    country.flagUrl = String(updates.flagUrl).trim();
+  } else if (updates.name !== undefined || updates.code !== undefined) {
+    country.flagUrl = getResolvedFlagUrl(country.name, country.code);
+  }
   if (updates.summary !== undefined) {
     country.summary = String(updates.summary).trim();
   }
@@ -367,6 +436,7 @@ const deleteCountry = asyncHandler(async (req, res) => {
 module.exports = {
   listCountries,
   getCountry,
+  resolveFlagByName,
   createCountry,
   bulkCreateCountries,
   updateCountry,
