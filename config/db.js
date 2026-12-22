@@ -22,7 +22,7 @@ async function connectDB() {
     serverSelectionTimeoutMS: 10000,
   });
 
-  console.log(`MongoDB connected: ${mongoose.connection.host}/${mongoose.connection.name}`);
+  console.log("MongoDB connected Successfully");
 }
 
 module.exports = { connectDB };
