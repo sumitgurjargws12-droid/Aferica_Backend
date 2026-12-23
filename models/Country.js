@@ -59,6 +59,11 @@ const countrySchema = new mongoose.Schema(
       default: "",
       trim: true,
     },
+    link: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     summary: {
       type: String,
       default: "",

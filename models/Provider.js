@@ -15,6 +15,11 @@ const providerSchema = new mongoose.Schema(
       trim: true,
       index: true,
     },
+    countryIds: {
+      type: [String],
+      default: undefined,
+      index: true,
+    },
     slug: {
       type: String,
       required: true,
@@ -42,6 +47,11 @@ const providerSchema = new mongoose.Schema(
     source: {
       type: String,
       default: "custom",
+      trim: true,
+    },
+    link: {
+      type: String,
+      default: "",
       trim: true,
     },
     isActive: {

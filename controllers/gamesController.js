@@ -8,30 +8,21 @@ const {
 } = require("../models/Counter");
 const ApiError = require("../utils/ApiError");
 const asyncHandler = require("../utils/asyncHandler");
-const { slugify } = require("../utils/helpers");
+const {
+  appendAndFilter,
+  buildCountryMatchFilter,
+  enrichCountryFields,
+  getDocCountryIds,
+  normalizeExternalLink,
+  resolveTargetCountries,
+  slugify,
+} = require("../utils/helpers");
 
 function normalizeProviderKey(name) {
   return String(name || "")
     .toLowerCase()
     .replace(/\s+(d|m|s|sg)$/i, "")
     .replace(/[^a-z0-9]/g, "");
-}
-
-function normalizeGameLink(rawLink) {
-  if (rawLink === undefined || rawLink === null) return "";
-  const trimmed = String(rawLink).trim();
-  if (!trimmed) return "";
-  if (
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("/")
-  ) {
-    return trimmed;
-  }
-  throw new ApiError(
-    400,
-    "Game link must start with http://, https://, or /."
-  );
 }
 
 function buildGameLookup(id) {
@@ -58,16 +49,18 @@ const listGames = asyncHandler(async (req, res) => {
     filter.isActive = { $ne: false };
   }
   if (countryId && countryId !== "all") {
-    filter.countryId = countryId.trim();
+    appendAndFilter(filter, buildCountryMatchFilter(countryId.trim()));
   }
   if (providerId && providerId !== "all") {
     filter.providerId = providerId.trim();
   } else if (provider && provider !== "all") {
     const trimmed = provider.trim();
-    filter.$or = [
-      { providerId: trimmed },
-      { providerSlug: trimmed.toLowerCase() },
-    ];
+    appendAndFilter(filter, {
+      $or: [
+        { providerId: trimmed },
+        { providerSlug: trimmed.toLowerCase() },
+      ],
+    });
   }
   if (mobile === "true") filter.mobile = true;
   if (mobile === "false") filter.mobile = false;
@@ -76,21 +69,16 @@ const listGames = asyncHandler(async (req, res) => {
 
   if (q && q.trim()) {
     const regex = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    const searchCond = {
+    appendAndFilter(filter, {
       $or: [
         { name: regex },
         { gameId: regex },
         { providerSlug: regex },
         { providerId: regex },
         { countryId: regex },
+        { countryIds: regex },
       ],
-    };
-    if (filter.$or) {
-      filter.$and = [{ $or: filter.$or }, searchCond];
-      delete filter.$or;
-    } else {
-      Object.assign(filter, searchCond);
-    }
+    });
   }
 
   const limit = Math.min(Math.max(Number(req.query.limit || 48), 1), 200);
@@ -116,8 +104,7 @@ const listGames = asyncHandler(async (req, res) => {
   const items = rawItems.map((g) => ({
     ...g,
     providerName: provMap.get(g.providerId)?.name || g.feedProvider || g.providerSlug,
-    countryName: countryMap.get(g.countryId)?.name || null,
-    countryCode: countryMap.get(g.countryId)?.code || null,
+    ...enrichCountryFields(g, countryMap),
   }));
 
   res.json({
@@ -137,24 +124,23 @@ const getGame = asyncHandler(async (req, res) => {
     throw new ApiError(404, `Game '${req.params.id}' not found.`);
   }
 
-  const [country, provider] = await Promise.all([
-    Country.findOne({ countryId: game.countryId }).select("countryId name code").lean(),
+  const [countries, provider] = await Promise.all([
+    Country.find().select("countryId name code").lean(),
     Provider.findOne({ providerId: game.providerId }).select("providerId name slug").lean(),
   ]);
+  const countryMap = new Map(countries.map((c) => [c.countryId, c]));
 
   res.json({
     data: {
       ...game,
       providerName: provider?.name || game.feedProvider || game.providerSlug,
-      countryName: country?.name || null,
-      countryCode: country?.code || null,
+      ...enrichCountryFields(game, countryMap),
     },
   });
 });
 
 const createGame = asyncHandler(async (req, res) => {
   const name = req.body?.name?.trim();
-  const countryId = req.body?.countryId?.trim();
   const providerId = req.body?.providerId?.trim();
   const providerSlugInput = req.body?.providerSlug?.trim().toLowerCase();
 
@@ -166,9 +152,10 @@ const createGame = asyncHandler(async (req, res) => {
   if (providerId) {
     provider = await Provider.findOne({ providerId }).lean();
   } else if (providerSlugInput) {
+    const rawCid = req.body?.countryId?.trim();
     provider = await Provider.findOne({
       slug: providerSlugInput,
-      ...(countryId ? { countryId } : {}),
+      ...(rawCid ? buildCountryMatchFilter(rawCid) : {}),
     }).lean();
   }
 
@@ -179,18 +166,30 @@ const createGame = asyncHandler(async (req, res) => {
     );
   }
 
-  const targetCountryId = countryId || provider.countryId;
-  const country = await Country.findOne({ countryId: targetCountryId }).lean();
-  if (!country) {
-    throw new ApiError(404, `Country '${targetCountryId}' not found.`);
+  const providerCountryIds = getDocCountryIds(provider);
+  const requestedCountries = await resolveTargetCountries(Country, req.body, {
+    required: false,
+  });
+  let targetCountryIds =
+    requestedCountries.length > 0
+      ? requestedCountries.map((c) => c.countryId)
+      : providerCountryIds;
+
+  if (requestedCountries.length > 0) {
+    const authorizedOverlap = targetCountryIds.filter((id) =>
+      providerCountryIds.includes(id)
+    );
+    if (authorizedOverlap.length === 0) {
+      throw new ApiError(
+        400,
+        `Provider '${provider.name}' (${provider.providerId}) is authorized for [${providerCountryIds.join(", ")}], not the selected countries.`
+      );
+    }
+    targetCountryIds = authorizedOverlap;
   }
 
-  if (provider.countryId !== country.countryId) {
-    throw new ApiError(
-      400,
-      `Provider '${provider.name}' (${provider.providerId}) belongs to '${provider.countryId}', not '${country.countryId}'.`
-    );
-  }
+  const allCountries = await Country.find().select("countryId name code").lean();
+  const countryMap = new Map(allCountries.map((c) => [c.countryId, c]));
 
   const rawGameId =
     req.body?.gameId?.trim() || (await getNextSequenceId("gameId", "GAM", 5));
@@ -201,12 +200,16 @@ const createGame = asyncHandler(async (req, res) => {
     id = `${rawGameId}-${Date.now()}`;
   }
 
-  const link = normalizeGameLink(req.body?.link);
+  const link = normalizeExternalLink(
+    req.body?.link || req.body?.url || req.body?.gameUrl || req.body?.gameLink,
+    "Game link"
+  );
 
   const created = await Game.create({
     id,
     gameId: rawGameId,
-    countryId: country.countryId,
+    countryId: targetCountryIds[0],
+    countryIds: targetCountryIds,
     providerId: provider.providerId,
     providerSlug: provider.slug,
     name,
@@ -222,52 +225,44 @@ const createGame = asyncHandler(async (req, res) => {
     data: {
       ...created.toObject(),
       providerName: provider.name,
-      countryName: country.name,
-      countryCode: country.code,
+      ...enrichCountryFields(created, countryMap),
     },
   });
 });
 
 const bulkCreateGames = asyncHandler(async (req, res) => {
-  const rawCountryId = req.body?.countryId?.trim();
   const defaultProviderId = req.body?.providerId?.trim();
   const rawList = req.body?.games;
 
-  if (!rawCountryId) {
-    throw new ApiError(400, "countryId is required for bulk game upload.");
-  }
   if (!Array.isArray(rawList) || rawList.length === 0) {
     throw new ApiError(400, "games array is required and cannot be empty.");
   }
 
-  const country = await Country.findOne({
+  const targetCountries = await resolveTargetCountries(Country, req.body);
+  const targetCountryIds = targetCountries.map((c) => c.countryId);
+
+  const matchingProviders = await Provider.find({
     $or: [
-      { countryId: rawCountryId },
-      { slug: rawCountryId.toLowerCase() },
-      { code: rawCountryId.toUpperCase() },
+      { countryId: { $in: targetCountryIds } },
+      { countryIds: { $in: targetCountryIds } },
     ],
   }).lean();
 
-  if (!country) {
-    throw new ApiError(404, `Country '${rawCountryId}' not found.`);
-  }
-
-  const countryProviders = await Provider.find({
-    countryId: country.countryId,
-  }).lean();
-
-  if (countryProviders.length === 0) {
+  if (matchingProviders.length === 0) {
     throw new ApiError(
       400,
-      `No providers exist for '${country.name}' (${country.countryId}). Add providers first.`
+      `No providers exist for selected countries (${targetCountryIds.join(", ")}). Add providers first.`
     );
   }
 
-  const byProviderId = new Map(countryProviders.map((p) => [p.providerId, p]));
-  const bySlug = new Map(countryProviders.map((p) => [p.slug, p]));
-  const byNormName = new Map(
-    countryProviders.map((p) => [normalizeProviderKey(p.name), p])
-  );
+  const byProviderId = new Map(matchingProviders.map((p) => [p.providerId, p]));
+  const bySlug = new Map();
+  const byNormName = new Map();
+  for (const p of matchingProviders) {
+    if (!bySlug.has(p.slug)) bySlug.set(p.slug, p);
+    const norm = normalizeProviderKey(p.name);
+    if (!byNormName.has(norm)) byNormName.set(norm, p);
+  }
 
   let fallbackProvider = null;
   if (defaultProviderId) {
@@ -275,7 +270,7 @@ const bulkCreateGames = asyncHandler(async (req, res) => {
     if (!fallbackProvider) {
       throw new ApiError(
         400,
-        `Provider '${defaultProviderId}' does not belong to '${country.countryId}'.`
+        `Provider '${defaultProviderId}' is not authorized for the selected countries.`
       );
     }
   }
@@ -322,14 +317,30 @@ const bulkCreateGames = asyncHandler(async (req, res) => {
       skipped.push({
         index: i,
         name,
-        reason: `Provider '${label}' not found in ${country.countryId}`,
+        reason: `Provider '${label}' not authorized in selected countries`,
+      });
+      continue;
+    }
+
+    const providerCountries = getDocCountryIds(matchedProvider);
+    const effectiveCountryIds = targetCountryIds.filter((id) =>
+      providerCountries.includes(id)
+    );
+    if (effectiveCountryIds.length === 0) {
+      skipped.push({
+        index: i,
+        name,
+        reason: `Provider '${matchedProvider.name}' not authorized for selected countries`,
       });
       continue;
     }
 
     let link = "";
     try {
-      link = normalizeGameLink(item?.link);
+      link = normalizeExternalLink(
+        item?.link || item?.url || item?.gameUrl || item?.gameLink || item?.website,
+        "Game link"
+      );
     } catch (err) {
       skipped.push({ index: i, name, reason: err.message });
       continue;
@@ -342,7 +353,8 @@ const bulkCreateGames = asyncHandler(async (req, res) => {
 
     pending.push({
       rawGameId,
-      countryId: country.countryId,
+      countryId: effectiveCountryIds[0],
+      countryIds: effectiveCountryIds,
       providerId: matchedProvider.providerId,
       providerSlug: matchedProvider.slug,
       name,
@@ -378,6 +390,7 @@ const bulkCreateGames = asyncHandler(async (req, res) => {
       id,
       gameId,
       countryId: doc.countryId,
+      countryIds: doc.countryIds,
       providerId: doc.providerId,
       providerSlug: doc.providerSlug,
       name: doc.name,
@@ -398,8 +411,12 @@ const bulkCreateGames = asyncHandler(async (req, res) => {
   res.status(201).json({
     data: inserted.slice(0, 50),
     meta: {
-      countryId: country.countryId,
-      countryName: country.name,
+      countryId: targetCountries[0].countryId,
+      countryIds: targetCountryIds,
+      countryName:
+        targetCountries.length === 1
+          ? targetCountries[0].name
+          : `${targetCountries.length} countries`,
       insertedCount: inserted.length,
       skippedCount: skipped.length,
       skipped: skipped.slice(0, 50),
@@ -415,7 +432,12 @@ const updateGame = asyncHandler(async (req, res) => {
 
   const updates = req.body || {};
 
-  if (updates.providerId || updates.countryId) {
+  if (
+    updates.providerId ||
+    updates.countryId ||
+    updates.countryIds ||
+    updates.allCountries
+  ) {
     const nextProviderId = updates.providerId
       ? String(updates.providerId).trim()
       : game.providerId;
@@ -424,22 +446,30 @@ const updateGame = asyncHandler(async (req, res) => {
       throw new ApiError(404, `Provider '${nextProviderId}' not found.`);
     }
 
-    const nextCountryId = updates.countryId
-      ? String(updates.countryId).trim()
-      : provider.countryId;
-    const country = await Country.findOne({ countryId: nextCountryId }).lean();
-    if (!country) {
-      throw new ApiError(404, `Country '${nextCountryId}' not found.`);
+    const providerCountries = getDocCountryIds(provider);
+    const hasCountryUpdate =
+      updates.countryId !== undefined ||
+      updates.countryIds !== undefined ||
+      updates.allCountries !== undefined;
+
+    let nextCountryIds = getDocCountryIds(game);
+    if (hasCountryUpdate) {
+      const requestedCountries = await resolveTargetCountries(Country, updates);
+      nextCountryIds = requestedCountries.map((c) => c.countryId);
     }
 
-    if (provider.countryId !== country.countryId) {
+    const overlap = nextCountryIds.filter((id) =>
+      providerCountries.includes(id)
+    );
+    if (overlap.length === 0) {
       throw new ApiError(
         400,
-        `Provider '${provider.providerId}' belongs to '${provider.countryId}', not '${country.countryId}'.`
+        `Provider '${provider.name}' (${provider.providerId}) is not authorized for the selected countries.`
       );
     }
 
-    game.countryId = country.countryId;
+    game.countryIds = overlap;
+    game.countryId = overlap[0];
     game.providerId = provider.providerId;
     game.providerSlug = provider.slug;
     game.feedProvider = provider.name;
@@ -463,7 +493,7 @@ const updateGame = asyncHandler(async (req, res) => {
     game.category = String(updates.category).trim();
   }
   if (updates.link !== undefined) {
-    game.link = normalizeGameLink(updates.link);
+    game.link = normalizeExternalLink(updates.link, "Game link");
   }
   if (updates.isActive !== undefined) {
     game.isActive = Boolean(updates.isActive);

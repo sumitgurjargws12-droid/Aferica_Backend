@@ -21,6 +21,11 @@ const gameSchema = new mongoose.Schema(
       trim: true,
       index: true,
     },
+    countryIds: {
+      type: [String],
+      default: undefined,
+      index: true,
+    },
     providerId: {
       type: String,
       required: true,

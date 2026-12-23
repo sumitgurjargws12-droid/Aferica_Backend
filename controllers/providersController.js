@@ -9,9 +9,15 @@ const {
 const ApiError = require("../utils/ApiError");
 const asyncHandler = require("../utils/asyncHandler");
 const {
+  appendAndFilter,
+  buildCountryMatchFilter,
   deriveProviderCode,
   deriveProviderGroup,
+  enrichCountryFields,
   formatGameCount,
+  getDocCountryIds,
+  normalizeExternalLink,
+  resolveTargetCountries,
   slugify,
 } = require("../utils/helpers");
 
@@ -35,14 +41,22 @@ const listProviders = asyncHandler(async (req, res) => {
     filter.isActive = { $ne: false };
   }
   if (countryId && countryId !== "all") {
-    filter.countryId = countryId.trim();
+    appendAndFilter(filter, buildCountryMatchFilter(countryId.trim()));
   }
   if (group && group !== "All providers") {
     filter.group = group.trim();
   }
   if (q && q.trim()) {
     const regex = new RegExp(q.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    filter.$or = [{ name: regex }, { slug: regex }, { providerId: regex }];
+    appendAndFilter(filter, {
+      $or: [
+        { name: regex },
+        { slug: regex },
+        { providerId: regex },
+        { countryId: regex },
+        { countryIds: regex },
+      ],
+    });
   }
 
   const [providers, countries, gameAgg] = await Promise.all([
@@ -59,11 +73,9 @@ const listProviders = asyncHandler(async (req, res) => {
 
   let data = providers.map((p) => {
     const gameCount = gameCountMap.get(p.providerId) || 0;
-    const country = countryMap.get(p.countryId);
     return {
       ...p,
-      countryName: country?.name || null,
-      countryCode: country?.code || null,
+      ...enrichCountryFields(p, countryMap),
       gameCount,
       games: formatGameCount(gameCount),
     };
@@ -92,20 +104,18 @@ const getProvider = asyncHandler(async (req, res) => {
     throw new ApiError(404, `Provider '${req.params.id}' not found.`);
   }
 
-  const [country, gameCount] = await Promise.all([
-    Country.findOne({ countryId: provider.countryId })
-      .select("countryId name code slug")
-      .lean(),
+  const [countries, gameCount] = await Promise.all([
+    Country.find().select("countryId name code slug").lean(),
     Game.countDocuments({
       providerId: provider.providerId,
       isActive: { $ne: false },
     }),
   ]);
+  const countryMap = new Map(countries.map((c) => [c.countryId, c]));
 
   const payload = {
     ...provider,
-    countryName: country?.name || null,
-    countryCode: country?.code || null,
+    ...enrichCountryFields(provider, countryMap),
     gameCount,
     games: formatGameCount(gameCount),
   };
@@ -142,26 +152,12 @@ const getProvider = asyncHandler(async (req, res) => {
 
 const createProvider = asyncHandler(async (req, res) => {
   const name = req.body?.name?.trim();
-  const rawCountryId = req.body?.countryId?.trim();
-
   if (!name) {
     throw new ApiError(400, "Provider name is required.");
   }
-  if (!rawCountryId) {
-    throw new ApiError(400, "countryId is required to register a provider.");
-  }
 
-  const country = await Country.findOne({
-    $or: [
-      { countryId: rawCountryId },
-      { slug: rawCountryId.toLowerCase() },
-      { code: rawCountryId.toUpperCase() },
-    ],
-  }).lean();
-
-  if (!country) {
-    throw new ApiError(404, `Country '${rawCountryId}' not found.`);
-  }
+  const targetCountries = await resolveTargetCountries(Country, req.body);
+  const targetCountryIds = targetCountries.map((c) => c.countryId);
 
   const slug = slugify(req.body?.slug?.trim() || name);
   if (!slug) {
@@ -169,13 +165,16 @@ const createProvider = asyncHandler(async (req, res) => {
   }
 
   const duplicate = await Provider.findOne({
-    countryId: country.countryId,
     slug,
+    $or: [
+      { countryId: { $in: targetCountryIds } },
+      { countryIds: { $in: targetCountryIds } },
+    ],
   }).lean();
   if (duplicate) {
     throw new ApiError(
       409,
-      `Provider '${name}' already exists for ${country.name} (${country.countryId}).`
+      `Provider '${name}' is already registered/authorized for one of the selected countries (${duplicate.providerId}). Edit that provider to manage its authorized countries.`
     );
   }
 
@@ -183,9 +182,15 @@ const createProvider = asyncHandler(async (req, res) => {
     req.body?.providerId?.trim().toUpperCase() ||
     (await getNextSequenceId("providerId", "PRV", 4));
 
+  const link = normalizeExternalLink(
+    req.body?.link || req.body?.url || req.body?.website,
+    "Provider link"
+  );
+
   const created = await Provider.create({
     providerId,
-    countryId: country.countryId,
+    countryId: targetCountryIds[0],
+    countryIds: targetCountryIds,
     slug,
     code: (req.body?.code?.trim() || deriveProviderCode(name))
       .toUpperCase()
@@ -193,14 +198,16 @@ const createProvider = asyncHandler(async (req, res) => {
     name,
     group: req.body?.group || deriveProviderGroup(name),
     source: req.body?.source?.trim() || "custom",
+    link,
     isActive: req.body?.isActive ?? true,
   });
+
+  const countryMap = new Map(targetCountries.map((c) => [c.countryId, c]));
 
   res.status(201).json({
     data: {
       ...created.toObject(),
-      countryName: country.name,
-      countryCode: country.code,
+      ...enrichCountryFields(created, countryMap),
       gameCount: 0,
       games: "0 games",
     },
@@ -208,37 +215,17 @@ const createProvider = asyncHandler(async (req, res) => {
 });
 
 const bulkCreateProviders = asyncHandler(async (req, res) => {
-  const rawCountryId = req.body?.countryId?.trim();
   const rawList = req.body?.providers;
-
-  if (!rawCountryId) {
-    throw new ApiError(400, "countryId is required for bulk provider upload.");
-  }
   if (!Array.isArray(rawList) || rawList.length === 0) {
     throw new ApiError(400, "providers array is required and cannot be empty.");
   }
 
-  const country = await Country.findOne({
-    $or: [
-      { countryId: rawCountryId },
-      { slug: rawCountryId.toLowerCase() },
-      { code: rawCountryId.toUpperCase() },
-    ],
-  }).lean();
+  const targetCountries = await resolveTargetCountries(Country, req.body);
+  const targetCountryIds = targetCountries.map((c) => c.countryId);
 
-  if (!country) {
-    throw new ApiError(404, `Country '${rawCountryId}' not found.`);
-  }
-
-  const existingInCountry = await Provider.find({
-    countryId: country.countryId,
-  })
-    .select("slug")
-    .lean();
-  const usedSlugs = new Set(existingInCountry.map((p) => p.slug));
-
-  const pending = [];
+  const validatedItems = [];
   const skipped = [];
+  const seenBatchSlugs = new Set();
 
   for (let i = 0; i < rawList.length; i++) {
     const item = typeof rawList[i] === "string" ? { name: rawList[i] } : rawList[i];
@@ -253,18 +240,25 @@ const bulkCreateProviders = asyncHandler(async (req, res) => {
       skipped.push({ index: i, name, reason: "Invalid provider name" });
       continue;
     }
-    if (usedSlugs.has(slug)) {
-      skipped.push({
-        index: i,
-        name,
-        reason: `Already exists in ${country.countryId}`,
-      });
+    if (seenBatchSlugs.has(slug)) {
+      skipped.push({ index: i, name, reason: "Duplicate row in upload batch" });
       continue;
     }
 
-    usedSlugs.add(slug);
-    pending.push({
-      countryId: country.countryId,
+    let link = "";
+    try {
+      link = normalizeExternalLink(
+        item?.link || item?.url || item?.website || item?.providerLink,
+        "Provider link"
+      );
+    } catch (err) {
+      skipped.push({ index: i, name, reason: err.message });
+      continue;
+    }
+
+    seenBatchSlugs.add(slug);
+    validatedItems.push({
+      index: i,
       slug,
       code: (item?.code?.trim() || deriveProviderCode(name))
         .toUpperCase()
@@ -272,18 +266,74 @@ const bulkCreateProviders = asyncHandler(async (req, res) => {
       name,
       group: item?.group || deriveProviderGroup(name),
       source: item?.source?.trim() || "bulk",
+      link,
       isActive: item?.isActive ?? true,
+    });
+  }
+
+  const existingBySlugDocs = await Provider.find({
+    slug: { $in: validatedItems.map((v) => v.slug) },
+  });
+  const existingBySlug = new Map();
+  for (const doc of existingBySlugDocs) {
+    if (!existingBySlug.has(doc.slug)) {
+      existingBySlug.set(doc.slug, doc);
+    }
+  }
+
+  const pendingNew = [];
+  const updatedDocs = [];
+
+  for (const item of validatedItems) {
+    const existingDoc = existingBySlug.get(item.slug);
+    if (existingDoc) {
+      const currentIds = getDocCountryIds(existingDoc);
+      const missingIds = targetCountryIds.filter((id) => !currentIds.includes(id));
+
+      if (missingIds.length === 0 && (!item.link || existingDoc.link === item.link)) {
+        skipped.push({
+          index: item.index,
+          name: item.name,
+          reason: "Already authorized for selected countries",
+        });
+        continue;
+      }
+
+      if (missingIds.length > 0) {
+        existingDoc.countryIds = [...currentIds, ...missingIds];
+        if (!existingDoc.countryId) {
+          existingDoc.countryId = existingDoc.countryIds[0];
+        }
+      }
+      if (item.link && !existingDoc.link) {
+        existingDoc.link = item.link;
+      }
+      await existingDoc.save();
+      updatedDocs.push(existingDoc);
+      continue;
+    }
+
+    pendingNew.push({
+      countryId: targetCountryIds[0],
+      countryIds: targetCountryIds,
+      slug: item.slug,
+      code: item.code,
+      name: item.name,
+      group: item.group,
+      source: item.source,
+      link: item.link,
+      isActive: item.isActive,
     });
   }
 
   const providerIds = await reserveSequenceRange(
     "providerId",
     "PRV",
-    pending.length,
+    pendingNew.length,
     4
   );
 
-  const toInsert = pending.map((doc, idx) => ({
+  const toInsert = pendingNew.map((doc, idx) => ({
     ...doc,
     providerId: providerIds[idx],
   }));
@@ -293,22 +343,36 @@ const bulkCreateProviders = asyncHandler(async (req, res) => {
       ? await Provider.insertMany(toInsert, { ordered: false })
       : [];
 
-  const enriched = inserted.map((p) => ({
+  const allCountries = await Country.find().select("countryId name code").lean();
+  const countryMap = new Map(allCountries.map((c) => [c.countryId, c]));
+
+  const enrichedNew = inserted.map((p) => ({
     ...p.toObject(),
-    countryName: country.name,
-    countryCode: country.code,
+    ...enrichCountryFields(p, countryMap),
     gameCount: 0,
     games: "0 games",
   }));
 
+  const enrichedUpdated = updatedDocs.map((p) => ({
+    ...p.toObject(),
+    ...enrichCountryFields(p, countryMap),
+  }));
+
   res.status(201).json({
-    data: enriched,
+    data: [...enrichedNew, ...enrichedUpdated],
     meta: {
-      countryId: country.countryId,
-      countryName: country.name,
-      insertedCount: enriched.length,
+      countryId: targetCountries[0].countryId,
+      countryIds: targetCountryIds,
+      countryName:
+        targetCountries.length === 1
+          ? targetCountries[0].name
+          : `${targetCountries.length} countries`,
+      countryNames: targetCountries.map((c) => c.name),
+      insertedCount: enrichedNew.length + enrichedUpdated.length,
+      createdCount: enrichedNew.length,
+      updatedCount: enrichedUpdated.length,
       skippedCount: skipped.length,
-      skipped,
+      skipped: skipped.slice(0, 100),
     },
   });
 });
@@ -323,18 +387,15 @@ const updateProvider = asyncHandler(async (req, res) => {
 
   const updates = req.body || {};
 
-  if (updates.countryId && updates.countryId !== provider.countryId) {
-    const nextCountry = await Country.findOne({
-      countryId: String(updates.countryId).trim(),
-    }).lean();
-    if (!nextCountry) {
-      throw new ApiError(404, `Country '${updates.countryId}' not found.`);
-    }
-    provider.countryId = nextCountry.countryId;
-    await Game.updateMany(
-      { providerId: provider.providerId },
-      { $set: { countryId: nextCountry.countryId } }
-    );
+  if (
+    updates.countryIds !== undefined ||
+    updates.countryId !== undefined ||
+    updates.allCountries !== undefined
+  ) {
+    const resolvedCountries = await resolveTargetCountries(Country, updates);
+    const nextCountryIds = resolvedCountries.map((c) => c.countryId);
+    provider.countryIds = nextCountryIds;
+    provider.countryId = nextCountryIds[0];
   }
 
   if (updates.name !== undefined) {
@@ -362,27 +423,28 @@ const updateProvider = asyncHandler(async (req, res) => {
   if (updates.group !== undefined) {
     provider.group = updates.group;
   }
+  if (updates.link !== undefined) {
+    provider.link = normalizeExternalLink(updates.link, "Provider link");
+  }
   if (updates.isActive !== undefined) {
     provider.isActive = Boolean(updates.isActive);
   }
 
   await provider.save();
 
-  const [country, gameCount] = await Promise.all([
-    Country.findOne({ countryId: provider.countryId })
-      .select("countryId name code")
-      .lean(),
+  const [allCountries, gameCount] = await Promise.all([
+    Country.find().select("countryId name code").lean(),
     Game.countDocuments({
       providerId: provider.providerId,
       isActive: { $ne: false },
     }),
   ]);
+  const countryMap = new Map(allCountries.map((c) => [c.countryId, c]));
 
   res.json({
     data: {
       ...provider.toObject(),
-      countryName: country?.name || null,
-      countryCode: country?.code || null,
+      ...enrichCountryFields(provider, countryMap),
       gameCount,
       games: formatGameCount(gameCount),
     },

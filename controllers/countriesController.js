@@ -8,7 +8,12 @@ const {
 } = require("../models/Counter");
 const ApiError = require("../utils/ApiError");
 const asyncHandler = require("../utils/asyncHandler");
-const { slugify } = require("../utils/helpers");
+const {
+  buildCountryMatchFilter,
+  getDocCountryIds,
+  normalizeExternalLink,
+  slugify,
+} = require("../utils/helpers");
 const { resolveCountryFlag } = require("../utils/countryFlag");
 
 function getResolvedFlagUrl(name, code, explicitFlagUrl = "") {
@@ -68,16 +73,23 @@ const listCountries = asyncHandler(async (req, res) => {
       .sort({ name: 1 });
   }
 
+  const countPipeline = [
+    { $match: { isActive: { $ne: false } } },
+    {
+      $project: {
+        effectiveCountries: {
+          $setUnion: [["$countryId"], { $ifNull: ["$countryIds", []] }],
+        },
+      },
+    },
+    { $unwind: "$effectiveCountries" },
+    { $group: { _id: "$effectiveCountries", count: { $sum: 1 } } },
+  ];
+
   const [countries, providerAgg, gameAgg] = await Promise.all([
     countryQuery.lean(),
-    Provider.aggregate([
-      { $match: { isActive: { $ne: false } } },
-      { $group: { _id: "$countryId", count: { $sum: 1 } } },
-    ]),
-    Game.aggregate([
-      { $match: { isActive: { $ne: false } } },
-      { $group: { _id: "$countryId", count: { $sum: 1 } } },
-    ]),
+    Provider.aggregate(countPipeline),
+    Game.aggregate(countPipeline),
   ]);
 
   const provCountMap = new Map(providerAgg.map((r) => [r._id, r.count]));
@@ -102,9 +114,10 @@ const getCountry = asyncHandler(async (req, res) => {
     throw new ApiError(404, `Country '${req.params.id}' not found.`);
   }
 
+  const countryMatch = buildCountryMatchFilter(country.countryId);
   const [providerCount, gameCount] = await Promise.all([
-    Provider.countDocuments({ countryId: country.countryId, isActive: { $ne: false } }),
-    Game.countDocuments({ countryId: country.countryId, isActive: { $ne: false } }),
+    Provider.countDocuments({ ...countryMatch, isActive: { $ne: false } }),
+    Game.countDocuments({ ...countryMatch, isActive: { $ne: false } }),
   ]);
 
   res.json({
@@ -201,6 +214,10 @@ const createCountry = asyncHandler(async (req, res) => {
     (await getNextSequenceId("countryId", "CNT", 4));
 
   const flagUrl = getResolvedFlagUrl(name, code, req.body?.flagUrl);
+  const link = normalizeExternalLink(
+    req.body?.link || req.body?.url || req.body?.website,
+    "Country link"
+  );
 
   const created = await Country.create({
     countryId,
@@ -216,6 +233,7 @@ const createCountry = asyncHandler(async (req, res) => {
         ? req.body.flagColors
         : ["#11B2BF", "#E7A92B", "#071F29"],
     flagUrl,
+    link,
     summary:
       req.body?.summary?.trim() ||
       `Explore popular sports and follow the action across ${name}.`,
@@ -305,6 +323,17 @@ const bulkCreateCountries = asyncHandler(async (req, res) => {
       autoIdNeeded++;
     }
 
+    let link = "";
+    try {
+      link = normalizeExternalLink(
+        item?.link || item?.url || item?.website || item?.countryLink,
+        "Country link"
+      );
+    } catch (err) {
+      skipped.push({ index: i, name, reason: err.message });
+      continue;
+    }
+
     pending.push({
       countryId: customId || null,
       slug,
@@ -319,6 +348,7 @@ const bulkCreateCountries = asyncHandler(async (req, res) => {
           ? item.flagColors
           : ["#11B2BF", "#E7A92B", "#071F29"],
       flagUrl: getResolvedFlagUrl(name, code, item?.flagUrl),
+      link,
       summary:
         item?.summary?.trim() ||
         `Explore popular sports and follow the action across ${name}.`,
@@ -390,6 +420,9 @@ async function performCountryUpdate(req, res) {
   } else if (updates.name !== undefined || updates.code !== undefined) {
     country.flagUrl = getResolvedFlagUrl(country.name, country.code);
   }
+  if (updates.link !== undefined) {
+    country.link = normalizeExternalLink(updates.link, "Country link");
+  }
   if (updates.summary !== undefined) {
     country.summary = String(updates.summary).trim();
   }
@@ -410,9 +443,10 @@ const deleteCountry = asyncHandler(async (req, res) => {
   }
 
   const cascade = req.query.cascade === "true";
+  const countryMatch = buildCountryMatchFilter(country.countryId);
   const [providerCount, gameCount] = await Promise.all([
-    Provider.countDocuments({ countryId: country.countryId }),
-    Game.countDocuments({ countryId: country.countryId }),
+    Provider.countDocuments(countryMatch),
+    Game.countDocuments(countryMatch),
   ]);
 
   if ((providerCount > 0 || gameCount > 0) && !cascade) {
@@ -423,10 +457,22 @@ const deleteCountry = asyncHandler(async (req, res) => {
   }
 
   if (cascade) {
-    await Promise.all([
-      Game.deleteMany({ countryId: country.countryId }),
-      Provider.deleteMany({ countryId: country.countryId }),
-    ]);
+    const detachOrDelete = async (Model) => {
+      const docs = await Model.find(countryMatch);
+      for (const doc of docs) {
+        const remaining = getDocCountryIds(doc).filter(
+          (id) => id !== country.countryId
+        );
+        if (remaining.length === 0) {
+          await doc.deleteOne();
+        } else {
+          doc.countryIds = remaining;
+          doc.countryId = remaining[0];
+          await doc.save();
+        }
+      }
+    };
+    await Promise.all([detachOrDelete(Game), detachOrDelete(Provider)]);
   }
 
   await country.deleteOne();

@@ -103,11 +103,27 @@ const getAnalytics = asyncHandler(async (_req, res) => {
     ]),
     Provider.aggregate([
       { $match: { isActive: { $ne: false } } },
-      { $group: { _id: "$countryId", count: { $sum: 1 } } },
+      {
+        $project: {
+          effectiveCountries: {
+            $setUnion: [["$countryId"], { $ifNull: ["$countryIds", []] }],
+          },
+        },
+      },
+      { $unwind: "$effectiveCountries" },
+      { $group: { _id: "$effectiveCountries", count: { $sum: 1 } } },
     ]),
     Game.aggregate([
       { $match: { isActive: { $ne: false } } },
-      { $group: { _id: "$countryId", count: { $sum: 1 } } },
+      {
+        $project: {
+          effectiveCountries: {
+            $setUnion: [["$countryId"], { $ifNull: ["$countryIds", []] }],
+          },
+        },
+      },
+      { $unwind: "$effectiveCountries" },
+      { $group: { _id: "$effectiveCountries", count: { $sum: 1 } } },
     ]),
     PerformanceMetric.find({ dateKey: { $in: windowKeys } }).lean(),
     Game.countDocuments({
