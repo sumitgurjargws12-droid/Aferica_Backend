@@ -14,7 +14,11 @@ const {
   normalizeExternalLink,
   slugify,
 } = require("../utils/helpers");
-const { resolveCountryFlag } = require("../utils/countryFlag");
+const {
+  formatCountryName,
+  resolveCountryFlag,
+  resolveCountryRegion,
+} = require("../utils/countryFlag");
 
 function getResolvedFlagUrl(name, code, explicitFlagUrl = "") {
   const customUrl = String(explicitFlagUrl || "").trim();
@@ -187,8 +191,7 @@ async function deriveUniqueCountryCode(name) {
 }
 
 const createCountry = asyncHandler(async (req, res) => {
-  const name = req.body?.name?.trim();
-  const region = req.body?.region?.trim() || "Africa";
+  const name = formatCountryName(req.body?.name);
 
   if (!name) {
     throw new ApiError(400, "Country name is required.");
@@ -201,6 +204,8 @@ const createCountry = asyncHandler(async (req, res) => {
 
   const requestedCode = req.body?.code?.trim().toUpperCase();
   const code = requestedCode || (await deriveUniqueCountryCode(name));
+  const region =
+    req.body?.region?.trim() || resolveCountryRegion(name, code) || "Global";
 
   const existing = await Country.findOne({
     $or: [{ slug }, { code }],
@@ -285,7 +290,7 @@ const bulkCreateCountries = asyncHandler(async (req, res) => {
 
   for (let i = 0; i < rawList.length; i++) {
     const item = typeof rawList[i] === "string" ? { name: rawList[i] } : rawList[i];
-    const name = item?.name?.trim();
+    const name = formatCountryName(item?.name);
     if (!name) {
       skipped.push({ index: i, name: "", reason: "Missing country name" });
       continue;
@@ -339,7 +344,8 @@ const bulkCreateCountries = asyncHandler(async (req, res) => {
       slug,
       name,
       code,
-      region: item?.region?.trim() || "Africa",
+      region:
+        item?.region?.trim() || resolveCountryRegion(name, code) || "Global",
       currency: item?.currency?.trim() || "Local currency",
       languages: item?.languages?.trim() || "English",
       premierLeague: item?.premierLeague?.trim() || `${name} Premier League`,
@@ -391,7 +397,7 @@ async function performCountryUpdate(req, res) {
 
   const updates = req.body || {};
   if (updates.name !== undefined) {
-    const trimmed = String(updates.name).trim();
+    const trimmed = formatCountryName(updates.name);
     if (!trimmed) throw new ApiError(400, "name cannot be empty.");
     country.name = trimmed;
   }
@@ -401,7 +407,11 @@ async function performCountryUpdate(req, res) {
     country.code = nextCode;
   }
   if (updates.region !== undefined) {
-    country.region = String(updates.region).trim();
+    const cleanRegion = String(updates.region).trim();
+    country.region =
+      cleanRegion ||
+      resolveCountryRegion(country.name, country.code) ||
+      "Global";
   }
   if (updates.currency !== undefined) {
     country.currency = String(updates.currency).trim();
